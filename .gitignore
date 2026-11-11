@@ -1,0 +1,12 @@
+# Generated data and submission outputs
+*.csv
+*.ppm
+*.pdf
+*.png
+*.tmp
+
+# Build artifacts
+*.o
+build/
+pandemic
+sweep
