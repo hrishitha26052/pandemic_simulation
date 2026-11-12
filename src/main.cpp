@@ -1,0 +1,355 @@
+#include <fstream>
+#include <algorithm>
+#include <numeric>
+#include <random>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <stdexcept>
+#include <vector>
+#include <cmath>
+
+enum class State : std::uint8_t {
+    Susceptible,
+    Infected,
+    Recovered,
+    Vaccinated,
+    Dead
+};
+
+struct Cell {
+    State state = State::Susceptible;
+    std::uint8_t daysInfected = 0;
+};
+
+using Grid = std::vector<Cell>;
+struct Counts {
+    std::size_t susceptible = 0;
+    std::size_t infected = 0;
+    std::size_t recovered = 0;
+    std::size_t vaccinated = 0;
+    std::size_t dead = 0;
+};
+std::size_t indexOf(std::size_t row, std::size_t col, std::size_t n) {
+    return row * n + col;
+}
+
+int countInfectedNeighbors(
+    const Grid& grid, std::size_t row, std::size_t col, std::size_t n
+) {
+    int count = 0;
+
+    for (int dr = -1; dr <= 1; ++dr) {
+        for (int dc = -1; dc <= 1; ++dc) {
+            if (dr == 0 && dc == 0) continue;
+
+            if ((dr == -1 && row == 0) ||
+                (dr == 1 && row + 1 == n) ||
+                (dc == -1 && col == 0) ||
+                (dc == 1 && col + 1 == n)) {
+                continue;
+            }
+
+            const std::size_t neighborRow =
+                dr == -1 ? row - 1 : (dr == 1 ? row + 1 : row);
+            const std::size_t neighborCol =
+                dc == -1 ? col - 1 : (dc == 1 ? col + 1 : col);
+
+            if (grid[indexOf(neighborRow, neighborCol, n)].state ==
+                State::Infected) {
+                ++count;
+            }
+        }
+    }
+
+    return count;
+}
+void initializeGrid(
+    Grid& grid,
+    double vaccinatedFraction,
+    std::size_t initiallyInfected,
+    std::uint64_t seed
+) {
+    std::vector<std::size_t> order(grid.size());
+    std::iota(order.begin(), order.end(), 0);
+
+    std::mt19937_64 generator(seed);
+    std::shuffle(order.begin(), order.end(), generator);
+
+    const std::size_t vaccinatedCount =
+        static_cast<std::size_t>(vaccinatedFraction * grid.size());
+
+    if (initiallyInfected > grid.size() - vaccinatedCount) {
+        throw std::invalid_argument("Too many initially infected people");
+    }
+
+    for (std::size_t i = 0; i < vaccinatedCount; ++i) {
+        grid[order[i]].state = State::Vaccinated;
+    }
+
+    for (std::size_t i = vaccinatedCount;
+         i < vaccinatedCount + initiallyInfected; ++i) {
+        grid[order[i]].state = State::Infected;
+    }
+}
+
+std::uint64_t mix64(std::uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+double rand01(
+    std::uint64_t seed,
+    std::uint64_t day,
+    std::uint64_t cellId,
+    std::uint64_t stream
+) {
+    std::uint64_t h = mix64(seed);
+    h = mix64(h ^ mix64(day + 0x632be59bd9b4e019ULL));
+    h = mix64(h ^ mix64(cellId + 0x8cb92baa3f3d8dd7ULL));
+    h = mix64(h ^ mix64(stream + 0x58f38ded4c72f3a1ULL));
+    return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+void simulateDay(
+    const Grid& current,
+    Grid& next,
+    std::size_t n,
+    std::uint64_t day,
+    double betaEff,
+    std::uint8_t infectiousDays,
+    double mortality,
+    std::uint64_t seed
+) {
+    for (std::size_t row = 0; row < n; ++row) {
+        for (std::size_t col = 0; col < n; ++col) {
+            const std::size_t id = indexOf(row, col, n);
+            const Cell source = current[id];
+            Cell target = source;
+
+            if (source.state == State::Susceptible) {
+                const int k = countInfectedNeighbors(current, row, col, n);
+                const double infectionProbability =
+                    1.0 - std::pow(1.0 - betaEff, k);
+
+                if (rand01(seed, day, id, 0) < infectionProbability) {
+                    target = {State::Infected, 0};
+                }
+            } else if (source.state == State::Infected) {
+                if (source.daysInfected + 1 >= infectiousDays) {
+                    if (rand01(seed, day, id, 1) < mortality) {
+                        target = {State::Dead, 0};
+                    } else {
+                        target = {State::Recovered, 0};
+                   }
+                } else {
+                    target.daysInfected = source.daysInfected + 1;
+                }
+            }
+
+            next[id] = target;
+        }
+    }
+}
+Counts countStates(const Grid& grid) {
+    Counts counts;
+
+    for (const Cell& cell : grid) {
+        switch (cell.state) {
+            case State::Susceptible: ++counts.susceptible; break;
+            case State::Infected:    ++counts.infected;    break;
+            case State::Recovered:   ++counts.recovered;   break;
+            case State::Vaccinated:  ++counts.vaccinated;  break;
+            case State::Dead:        ++counts.dead;        break;
+        }
+    }
+
+    return counts;
+}
+std::uint64_t gridChecksum(const Grid& grid) {
+    std::uint64_t hash = 0x243f6a8885a308d3ULL;
+
+    for (std::size_t id = 0; id < grid.size(); ++id) {
+        const std::uint64_t cellValue =
+            static_cast<std::uint64_t>(grid[id].state) |
+            (static_cast<std::uint64_t>(grid[id].daysInfected) << 8);
+
+        hash = mix64(hash ^ cellValue ^ mix64(id));
+    }
+
+    return hash;
+}
+int main(int argc, char* argv[]) {
+    std::size_t n = 10;
+    std::size_t days = 30;
+double beta = 0.08;
+double maskFactor = 1.0;
+double lockdownFactor = 0.3;
+double thetaOn = 0.02;
+double thetaOff = 0.005;
+std::size_t infectiousDays = 7;
+double mortality = 0.01;
+std::size_t initialInfected = 10;
+double vaccinatedFraction = 0.0;
+std::uint64_t seed = 42;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+
+        if (arg == "--n" && i + 1 < argc) {
+            n = std::stoull(argv[++i]);
+        } else if (arg == "--days" && i + 1 < argc) {
+            days = std::stoull(argv[++i]);
+        } else if (arg == "--beta" && i + 1 < argc) {
+            beta = std::stod(argv[++i]);
+        } else if (arg == "--mask" && i + 1 < argc) {
+            maskFactor = std::stod(argv[++i]);
+        } else if (arg == "--lockdown-factor" && i + 1 < argc) {
+            lockdownFactor = std::stod(argv[++i]);
+        } else if (arg == "--theta-on" && i + 1 < argc) {
+            thetaOn = std::stod(argv[++i]);
+        } else if (arg == "--theta-off" && i + 1 < argc) {
+            thetaOff = std::stod(argv[++i]);
+        } else if (arg == "--infectious-days" && i + 1 < argc) {
+            infectiousDays = std::stoull(argv[++i]);
+        } else if (arg == "--mortality" && i + 1 < argc) {
+            mortality = std::stod(argv[++i]);
+        } else if (arg == "--initial" && i + 1 < argc) {
+            initialInfected = std::stoull(argv[++i]);
+        } else if (arg == "--vaccinated" && i + 1 < argc) {
+            vaccinatedFraction = std::stod(argv[++i]);
+        } else if (arg == "--seed" && i + 1 < argc) {
+            seed = std::stoull(argv[++i]);
+        } else {
+            std::cerr << "Usage: pandemic [--n N] [--days DAYS]" << std::endl;
+            return 1;
+        }
+    }
+
+    if (n == 0 || days == 0) {
+        std::cerr << "N and days must be positive." << std::endl;
+        return 1;
+    }
+
+    if (!std::isfinite(beta) || beta < 0.0 || beta > 1.0 ||
+        !std::isfinite(mortality) || mortality < 0.0 || mortality > 1.0 ||
+        !std::isfinite(vaccinatedFraction) ||
+        vaccinatedFraction < 0.0 || vaccinatedFraction > 1.0 ||
+        !std::isfinite(maskFactor) || maskFactor < 0.0 || maskFactor > 1.0) {
+        std::cerr << "beta, mortality, vaccination, and mask values must be between 0 and 1."
+                  << std::endl;
+        return 1;
+    }
+
+    if (infectiousDays == 0 || infectiousDays > 255) {
+        std::cerr << "infectious-days must be between 1 and 255."
+                  << std::endl;
+        return 1;
+    }
+
+    const std::size_t cellCount = n * n;
+    const std::size_t vaccinatedForValidation =
+        static_cast<std::size_t>(vaccinatedFraction * cellCount);
+    if (initialInfected > cellCount - vaccinatedForValidation) {
+        std::cerr << "initial infections exceed the susceptible population."
+                  << std::endl;
+        return 1;
+    }
+
+    std::cout << "Hash sample: " << rand01(42, 1, 17, 0) << std::endl;
+    Grid current(n * n);
+    Grid next(n * n);
+    initializeGrid(current, vaccinatedFraction, initialInfected, seed);
+    std::size_t infectedCount = 0;
+    std::size_t vaccinatedCount = 0;
+    for (const Cell& cell : current) {
+        if (cell.state == State::Infected) {
+            ++infectedCount;
+        } else if (cell.state == State::Vaccinated) {
+            ++vaccinatedCount;
+        }
+    }
+    std::cout << "Initially infected: " << infectedCount << std::endl;
+    std::cout << "Vaccinated: " << vaccinatedCount << std::endl;
+    std::ofstream csv("daily.csv");
+    csv << "day,S,I,R,V,D,beta_eff,checksum" << std::endl;
+
+    double betaEff = beta * maskFactor;
+    bool lockdownActive = false;
+
+    simulateDay(current, next, n, 0, betaEff,
+                static_cast<std::uint8_t>(infectiousDays), mortality, seed);
+
+    std::size_t infectedAfterOneDay = 0;
+    for (const Cell& cell : next) {
+        if (cell.state == State::Infected) {
+            ++infectedAfterOneDay;
+        }
+    }
+    std::cout << "Infected after one day: "
+              << infectedAfterOneDay << std::endl;
+
+    current.swap(next);
+    const Counts dayOne = countStates(current);
+    const double dayOneFraction =
+        static_cast<double>(dayOne.infected) / cellCount;
+    if (dayOneFraction > thetaOn) {
+        lockdownActive = true;
+        betaEff *= lockdownFactor;
+    }
+csv << 1 << ','
+    << dayOne.susceptible << ','
+    << dayOne.infected << ','
+    << dayOne.recovered << ','
+    << dayOne.vaccinated << ','
+    << dayOne.dead << ','
+    << 0.08 << ','
+    << gridChecksum(current) << std::endl;
+for (std::uint64_t day = 1; day < days; ++day) {
+                                simulateDay(current, next, n, day, betaEff,
+                            static_cast<std::uint8_t>(infectiousDays), mortality, seed);
+        current.swap(next);
+
+        const Counts daily = countStates(current);
+        csv << (day + 1) << ','
+            << daily.susceptible << ','
+            << daily.infected << ','
+            << daily.recovered << ','
+            << daily.vaccinated << ','
+            << daily.dead << ','
+            << betaEff << ','
+            << gridChecksum(current) << std::endl;
+        const double infectedFraction =
+            static_cast<double>(daily.infected) / cellCount;
+
+        if (!lockdownActive && infectedFraction > thetaOn) {
+            lockdownActive = true;
+            betaEff *= lockdownFactor;
+        } else if (lockdownActive && infectedFraction < thetaOff) {
+            lockdownActive = false;
+            betaEff = beta * maskFactor;
+        }    }
+
+    std::size_t infectedAfter30Days = 0;
+    for (const Cell& cell : current) {
+        if (cell.state == State::Infected) {
+            ++infectedAfter30Days;
+        }
+    }
+        std::cout << "Infected after " << days << " days: "
+              << infectedAfter30Days << std::endl;
+    const Counts finalCounts = countStates(current);
+    std::cout << "Final S/I/R/V/D: "
+              << finalCounts.susceptible << "/"
+              << finalCounts.infected << "/"
+              << finalCounts.recovered << "/"
+              << finalCounts.vaccinated << "/"
+              << finalCounts.dead << std::endl;
+    std::cout << "Final checksum: " << gridChecksum(current) << std::endl;
+        std::cout << "Created two grids with "
+              << current.size() << " cells each." << std::endl;
+    return 0;
+}
