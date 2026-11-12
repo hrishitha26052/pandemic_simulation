@@ -180,16 +180,47 @@ Counts simulateDayParallel(
 
     for (std::size_t worker = 0; worker < threadCount; ++worker) {
         workers.emplace_back([&, worker]() {
-                        const std::size_t firstRow =
-                layout == "interleaved" ? worker : worker * n / threadCount;
-            const std::size_t lastRow =
-                layout == "interleaved" ? n : (worker + 1) * n / threadCount;
-            const std::size_t rowStep =
-                layout == "interleaved" ? threadCount : 1;
+                                    std::size_t firstRow = worker * n / threadCount;
+            std::size_t lastRow = (worker + 1) * n / threadCount;
+            std::size_t rowStep = 1;
+            std::size_t firstCol = 0;
+            std::size_t lastCol = n;
+
+            if (layout == "interleaved") {
+                firstRow = worker;
+                lastRow = n;
+                rowStep = threadCount;
+            } else if (layout == "blocks") {
+                const std::size_t blockRows =
+                    static_cast<std::size_t>(std::sqrt(
+                        static_cast<double>(threadCount)));
+                const std::size_t baseBlocks = threadCount / blockRows;
+                const std::size_t extraBlocks = threadCount % blockRows;
+
+                std::size_t blockRow = 0;
+                while (blockRow + 1 < blockRows &&
+                       worker >= (blockRow + 1) * baseBlocks +
+                           ((blockRow + 1 < extraBlocks)
+                                ? blockRow + 1 : extraBlocks)) {
+                    ++blockRow;
+                }
+
+                const std::size_t blocksBefore =
+                    blockRow * baseBlocks +
+                    (blockRow < extraBlocks ? blockRow : extraBlocks);
+                const std::size_t blocksInRow =
+                    baseBlocks + (blockRow < extraBlocks ? 1 : 0);
+                const std::size_t blockCol = worker - blocksBefore;
+
+                firstRow = blockRow * n / blockRows;
+                lastRow = (blockRow + 1) * n / blockRows;
+                firstCol = blockCol * n / blocksInRow;
+                lastCol = (blockCol + 1) * n / blocksInRow;
+            }
             Counts& counts = localCounts[worker];
 
             for (std::size_t row = firstRow; row < lastRow; row += rowStep) {
-                for (std::size_t col = 0; col < n; ++col) {
+                for (std::size_t col = firstCol; col < lastCol; ++col) {
                     const std::size_t id = indexOf(row, col, n);
                     const Cell source = current[id];
                     Cell target = source;
