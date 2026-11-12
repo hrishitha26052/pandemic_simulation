@@ -1,3 +1,4 @@
+#include <thread>
 #include <fstream>
 #include <algorithm>
 #include <numeric>
@@ -154,6 +155,87 @@ void simulateDay(
         }
     }
 }
+Counts simulateDayParallel(
+    const Grid& current,
+    Grid& next,
+    std::size_t n,
+    std::uint64_t day,
+    double betaEff,
+    std::uint8_t infectiousDays,
+    double mortality,
+    std::uint64_t seed,
+    std::size_t threadCount
+) {
+    if (threadCount == 0) {
+        threadCount = 1;
+    }
+    if (threadCount > n) {
+        threadCount = n;
+    }
+
+    std::vector<Counts> localCounts(threadCount);
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+
+    for (std::size_t worker = 0; worker < threadCount; ++worker) {
+        workers.emplace_back([&, worker]() {
+            const std::size_t firstRow = worker * n / threadCount;
+            const std::size_t lastRow = (worker + 1) * n / threadCount;
+            Counts& counts = localCounts[worker];
+
+            for (std::size_t row = firstRow; row < lastRow; ++row) {
+                for (std::size_t col = 0; col < n; ++col) {
+                    const std::size_t id = indexOf(row, col, n);
+                    const Cell source = current[id];
+                    Cell target = source;
+
+                    if (source.state == State::Susceptible) {
+                        const int k = countInfectedNeighbors(current, row, col, n);
+                        const double probability =
+                            1.0 - std::pow(1.0 - betaEff, k);
+                        if (rand01(seed, day, id, 0) < probability) {
+                            target = {State::Infected, 0};
+                        }
+                    } else if (source.state == State::Infected) {
+                        if (source.daysInfected + 1 >= infectiousDays) {
+                            if (rand01(seed, day, id, 1) < mortality) {
+                                target = {State::Dead, 0};
+                            } else {
+                                target = {State::Recovered, 0};
+                            }
+                        } else {
+                            target.daysInfected = source.daysInfected + 1;
+                        }
+                    }
+
+                    next[id] = target;
+
+                    switch (target.state) {
+                        case State::Susceptible: ++counts.susceptible; break;
+                        case State::Infected:    ++counts.infected; break;
+                        case State::Recovered:   ++counts.recovered; break;
+                        case State::Vaccinated:  ++counts.vaccinated; break;
+                        case State::Dead:        ++counts.dead; break;
+                    }
+                }
+            }
+        });
+    }
+
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+
+    Counts total;
+    for (const Counts& counts : localCounts) {
+        total.susceptible += counts.susceptible;
+        total.infected += counts.infected;
+        total.recovered += counts.recovered;
+        total.vaccinated += counts.vaccinated;
+        total.dead += counts.dead;
+    }
+    return total;
+}
 Counts countStates(const Grid& grid) {
     Counts counts;
 
@@ -195,6 +277,7 @@ double mortality = 0.01;
 std::size_t initialInfected = 10;
 double vaccinatedFraction = 0.0;
 std::uint64_t seed = 42;
+std::size_t threadCount = 1;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -223,6 +306,8 @@ std::uint64_t seed = 42;
             vaccinatedFraction = std::stod(argv[++i]);
         } else if (arg == "--seed" && i + 1 < argc) {
             seed = std::stoull(argv[++i]);
+        } else if (arg == "--threads" && i + 1 < argc) {
+            threadCount = std::stoull(argv[++i]);
         } else {
             std::cerr << "Usage: pandemic [--n N] [--days DAYS]" << std::endl;
             return 1;
@@ -280,8 +365,8 @@ std::uint64_t seed = 42;
     double betaEff = beta * maskFactor;
     bool lockdownActive = false;
 
-    simulateDay(current, next, n, 0, betaEff,
-                static_cast<std::uint8_t>(infectiousDays), mortality, seed);
+    simulateDayParallel(current, next, n, 0, betaEff,
+                static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount);
 
     std::size_t infectedAfterOneDay = 0;
     for (const Cell& cell : next) {
@@ -309,8 +394,8 @@ csv << 1 << ','
     << 0.08 << ','
     << gridChecksum(current) << std::endl;
 for (std::uint64_t day = 1; day < days; ++day) {
-                                simulateDay(current, next, n, day, betaEff,
-                            static_cast<std::uint8_t>(infectiousDays), mortality, seed);
+                                simulateDayParallel(current, next, n, day, betaEff,
+                            static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount);
         current.swap(next);
 
         const Counts daily = countStates(current);
