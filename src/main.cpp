@@ -328,8 +328,10 @@ const std::string& executor
         };
             if (executor == "pool") {
                 tasks.push_back(pool.submit(std::move(work)));
-            } else {
+            } else if (executor == "per-day") {
                 dailyWorkers.emplace_back(std::move(work));
+            } else {
+                work();
             }
     }
 
@@ -418,7 +420,18 @@ bool writeSnapshot(
 
     return static_cast<bool>(image);
 }
+#ifndef PANDEMIC_NO_MAIN
 int main(int argc, char* argv[]) {
+    double simulationSeconds = 0.0;
+    auto timedSimulateDay = [&](auto&&... args) {
+        const auto start = std::chrono::steady_clock::now();
+        Counts result = simulateDayParallel(
+            std::forward<decltype(args)>(args)...);
+        simulationSeconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - start).count();
+        return result;
+    };
+
     std::size_t n = 10;
     std::size_t days = 30;
 double beta = 0.08;
@@ -439,6 +452,7 @@ std::size_t chunkCount = 0;
     std::string snapshotMode = "blocking";
 std::string executor = "pool";
 std::string layout = "strips";
+    bool fixedDays = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -483,6 +497,8 @@ std::string layout = "strips";
             snapshotMode = argv[++i];
         } else if (arg == "--layout" && i + 1 < argc) {
             layout = argv[++i];
+        } else if (arg == "--fixed-days") {
+            fixedDays = true;
         } else {
             std::cerr << "Usage: pandemic [--n N] [--days DAYS]" << std::endl;
             return 1;
@@ -492,6 +508,18 @@ std::string layout = "strips";
     if (chunkCount == 0) chunkCount = threadCount;
     if (threadCount == 0 || chunkCount == 0) {
         std::cerr << "Threads and chunks must be positive." << std::endl;
+        return 1;
+    }
+    if (executor != "pool" && executor != "per-day" &&
+        executor != "sequential") {
+        std::cerr << "--executor must be pool, per-day, or sequential."
+                  << std::endl;
+        return 1;
+    }
+    if (layout != "strips" && layout != "blocks" &&
+        layout != "interleaved") {
+        std::cerr << "--layout must be strips, blocks, or interleaved."
+                  << std::endl;
         return 1;
     }
      if (ioLatencyMs < 0 ||
@@ -511,7 +539,11 @@ std::string layout = "strips";
         !std::isfinite(mortality) || mortality < 0.0 || mortality > 1.0 ||
         !std::isfinite(vaccinatedFraction) ||
         vaccinatedFraction < 0.0 || vaccinatedFraction > 1.0 ||
-        !std::isfinite(maskFactor) || maskFactor < 0.0 || maskFactor > 1.0) {
+        !std::isfinite(maskFactor) || maskFactor < 0.0 || maskFactor > 1.0 ||
+        !std::isfinite(lockdownFactor) || lockdownFactor < 0.0 || lockdownFactor > 1.0 ||
+        !std::isfinite(thetaOn) || thetaOn < 0.0 || thetaOn > 1.0 ||
+        !std::isfinite(thetaOff) || thetaOff < 0.0 || thetaOff > 1.0 ||
+        thetaOff > thetaOn) {
         std::cerr << "beta, mortality, vaccination, and mask values must be between 0 and 1."
                   << std::endl;
         return 1;
@@ -578,8 +610,10 @@ std::string layout = "strips";
 
     double betaEff = beta * maskFactor;
     bool lockdownActive = false;
+    const double betaUsedOnDayOne = betaEff;
+    std::size_t daysRun = 0;
 
-    simulateDayParallel(current, next, n, 0, betaEff,
+    timedSimulateDay(current, next, n, 0, betaEff,
                 static_cast<std::uint8_t>(infectiousDays), mortality, seed, chunkCount, layout, pool, executor);
 
     std::size_t infectedAfterOneDay = 0;
@@ -592,6 +626,7 @@ std::string layout = "strips";
               << infectedAfterOneDay << std::endl;
 
     current.swap(next);
+    daysRun = 1;
     const Counts dayOne = countStates(current);
     const double dayOneFraction =
         static_cast<double>(dayOne.infected) / cellCount;
@@ -605,17 +640,21 @@ csv << 1 << ','
     << dayOne.recovered << ','
     << dayOne.vaccinated << ','
     << dayOne.dead << ','
-    << 0.08 << ','
+    << betaUsedOnDayOne << ','
     << gridChecksum(current) << std::endl;
     if (snapshotEvery > 0 && 1 % snapshotEvery == 0) {
         saveSnapshot(1);
     }
 for (std::uint64_t day = 1; day < days; ++day) {
-                                simulateDayParallel(current, next, n, day, betaEff,
+        if (!fixedDays && dayOne.infected == 0) {
+            break;
+        }
+                                timedSimulateDay(current, next, n, day, betaEff,
                             static_cast<std::uint8_t>(infectiousDays), mortality, seed, chunkCount, layout, pool, executor);
         current.swap(next);
 
         const Counts daily = countStates(current);
+        daysRun = day + 1;
         csv << (day + 1) << ','
             << daily.susceptible << ','
             << daily.infected << ','
@@ -637,7 +676,11 @@ for (std::uint64_t day = 1; day < days; ++day) {
         } else if (lockdownActive && infectedFraction < thetaOff) {
             lockdownActive = false;
             betaEff = beta * maskFactor;
-        }    }
+        }
+        if (!fixedDays && daily.infected == 0) {
+            break;
+        }
+    }
 
     std::size_t infectedAfter30Days = 0;
     for (const Cell& cell : current) {
@@ -645,7 +688,7 @@ for (std::uint64_t day = 1; day < days; ++day) {
             ++infectedAfter30Days;
         }
     }
-        std::cout << "Infected after " << days << " days: "
+        std::cout << "Infected after " << daysRun << " days: "
               << infectedAfter30Days << std::endl;
     const Counts finalCounts = countStates(current);
     std::cout << "Final S/I/R/V/D: "
@@ -659,8 +702,10 @@ for (std::uint64_t day = 1; day < days; ++day) {
             std::cerr << "Snapshot failed." << std::endl;
         }
     }
+std::cout << "Simulation-only seconds: "<< simulationSeconds << std::endl;
 std::cout << "Final checksum: " << gridChecksum(current) << std::endl;
         std::cout << "Created two grids with "
               << current.size() << " cells each." << std::endl;
     return 0;
 }
+#endif
