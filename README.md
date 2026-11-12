@@ -2,7 +2,7 @@
 
 This repository contains the C++17 implementation for the pandemic simulation assignment. The program models an infectious disease on a square grid and provides sequential, threaded, asynchronous, performance, and epidemiology components.
 
-The final report is available as [`report.pdf`](report.pdf).
+The final report is available as [`report.pdf`](report.pdf). It includes an original design flowchart and the results and discussion for each assignment part.
 
 ## Build
 
