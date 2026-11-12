@@ -230,45 +230,45 @@ Counts simulateDayParallel(
     std::uint8_t infectiousDays,
     double mortality,
     std::uint64_t seed,
-    std::size_t threadCount,
+    std::size_t chunkCount,
     const std::string& layout,
     ThreadPool& pool,
 const std::string& executor
 ) {
-    if (threadCount == 0) {
-        threadCount = 1;
+    if (chunkCount == 0) {
+        chunkCount = 1;
     }
-    if (threadCount > n) {
-        threadCount = n;
+    if (chunkCount > n) {
+        chunkCount = n;
     }
 
-    std::vector<Counts> localCounts(threadCount);
+    std::vector<Counts> localCounts(chunkCount);
     std::vector<std::future<void>> tasks;
-    tasks.reserve(threadCount);
+    tasks.reserve(chunkCount);
     std::vector<std::thread> dailyWorkers;
 
-    for (std::size_t worker = 0; worker < threadCount; ++worker) {
-                auto work = [&, worker]() {
-                                    std::size_t firstRow = worker * n / threadCount;
-            std::size_t lastRow = (worker + 1) * n / threadCount;
+    for (std::size_t chunk = 0; chunk < chunkCount; ++chunk) {
+                auto work = [&, chunk]() {
+                                    std::size_t firstRow = chunk * n / chunkCount;
+            std::size_t lastRow = (chunk + 1) * n / chunkCount;
             std::size_t rowStep = 1;
             std::size_t firstCol = 0;
             std::size_t lastCol = n;
 
             if (layout == "interleaved") {
-                firstRow = worker;
+                firstRow = chunk;
                 lastRow = n;
-                rowStep = threadCount;
+                rowStep = chunkCount;
             } else if (layout == "blocks") {
                 const std::size_t blockRows =
                     static_cast<std::size_t>(std::sqrt(
-                        static_cast<double>(threadCount)));
-                const std::size_t baseBlocks = threadCount / blockRows;
-                const std::size_t extraBlocks = threadCount % blockRows;
+                        static_cast<double>(chunkCount)));
+                const std::size_t baseBlocks = chunkCount / blockRows;
+                const std::size_t extraBlocks = chunkCount % blockRows;
 
                 std::size_t blockRow = 0;
                 while (blockRow + 1 < blockRows &&
-                       worker >= (blockRow + 1) * baseBlocks +
+                       chunk >= (blockRow + 1) * baseBlocks +
                            ((blockRow + 1 < extraBlocks)
                                 ? blockRow + 1 : extraBlocks)) {
                     ++blockRow;
@@ -279,14 +279,14 @@ const std::string& executor
                     (blockRow < extraBlocks ? blockRow : extraBlocks);
                 const std::size_t blocksInRow =
                     baseBlocks + (blockRow < extraBlocks ? 1 : 0);
-                const std::size_t blockCol = worker - blocksBefore;
+                const std::size_t blockCol = chunk - blocksBefore;
 
                 firstRow = blockRow * n / blockRows;
                 lastRow = (blockRow + 1) * n / blockRows;
                 firstCol = blockCol * n / blocksInRow;
                 lastCol = (blockCol + 1) * n / blocksInRow;
             }
-            Counts& counts = localCounts[worker];
+            Counts& counts = localCounts[chunk];
 
             for (std::size_t row = firstRow; row < lastRow; row += rowStep) {
                 for (std::size_t col = firstCol; col < lastCol; ++col) {
@@ -335,8 +335,8 @@ const std::string& executor
         for (std::future<void>& task : tasks) {
         task.get();
     }
-    for (std::thread& worker : dailyWorkers) {
-        worker.join();
+    for (std::thread& chunk : dailyWorkers) {
+        chunk.join();
     }
     Counts total;
     for (const Counts& counts : localCounts) {
@@ -390,6 +390,7 @@ std::size_t initialInfected = 10;
 double vaccinatedFraction = 0.0;
 std::uint64_t seed = 42;
 std::size_t threadCount = 1;
+std::size_t chunkCount = 0;
 std::string executor = "pool";
 std::string layout = "strips";
 
@@ -424,12 +425,20 @@ std::string layout = "strips";
             threadCount = std::stoull(argv[++i]);
         } else if (arg == "--executor" && i + 1 < argc) {
             executor = argv[++i];
+        } else if (arg == "--chunks" && i + 1 < argc) {
+            chunkCount = std::stoull(argv[++i]);
         } else if (arg == "--layout" && i + 1 < argc) {
             layout = argv[++i];
         } else {
             std::cerr << "Usage: pandemic [--n N] [--days DAYS]" << std::endl;
             return 1;
         }
+    }
+
+    if (chunkCount == 0) chunkCount = threadCount;
+    if (threadCount == 0 || chunkCount == 0) {
+        std::cerr << "Threads and chunks must be positive." << std::endl;
+        return 1;
     }
 
     if (n == 0 || days == 0) {
@@ -485,7 +494,7 @@ std::string layout = "strips";
     bool lockdownActive = false;
 
     simulateDayParallel(current, next, n, 0, betaEff,
-                static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool, executor);
+                static_cast<std::uint8_t>(infectiousDays), mortality, seed, chunkCount, layout, pool, executor);
 
     std::size_t infectedAfterOneDay = 0;
     for (const Cell& cell : next) {
@@ -514,7 +523,7 @@ csv << 1 << ','
     << gridChecksum(current) << std::endl;
 for (std::uint64_t day = 1; day < days; ++day) {
                                 simulateDayParallel(current, next, n, day, betaEff,
-                            static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool, executor);
+                            static_cast<std::uint8_t>(infectiousDays), mortality, seed, chunkCount, layout, pool, executor);
         current.swap(next);
 
         const Counts daily = countStates(current);
