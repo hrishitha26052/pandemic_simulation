@@ -1,4 +1,8 @@
 #include <thread>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <queue>
 #include <fstream>
 #include <algorithm>
 #include <numeric>
@@ -10,7 +14,69 @@
 #include <stdexcept>
 #include <vector>
 #include <cmath>
+#include <functional>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
+class ThreadPool {
+public:
+    explicit ThreadPool(std::size_t threadCount) {
+        for (std::size_t i = 0; i < threadCount; ++i) {
+            workers_.emplace_back([this]() {
+                while (true) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex_);
+                        ready_.wait(lock, [this]() {
+                            return stopping_ || !tasks_.empty();
+                        });
+                        if (stopping_ && tasks_.empty()) {
+                            return;
+                        }
+                        task = std::move(tasks_.front());
+                        tasks_.pop();
+                    }
+                    task();
+                }
+            });
+        }
+    }
+
+    ~ThreadPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        for (std::thread& worker : workers_) {
+            worker.join();
+        }
+    }
+
+    template <class Function>
+    auto submit(Function function)
+        -> std::future<decltype(function())> {
+        using Result = decltype(function());
+        auto task = std::make_shared<std::packaged_task<Result()>>(
+            std::move(function));
+        std::future<Result> result = task->get_future();
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tasks_.emplace([task]() { (*task)(); });
+        }
+        ready_.notify_one();
+        return result;
+    }
+
+private:
+    std::vector<std::thread> workers_;
+    std::queue<std::function<void()>> tasks_;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    bool stopping_ = false;
+};
 enum class State : std::uint8_t {
     Susceptible,
     Infected,
@@ -165,7 +231,8 @@ Counts simulateDayParallel(
     double mortality,
     std::uint64_t seed,
     std::size_t threadCount,
-    const std::string& layout
+    const std::string& layout,
+    ThreadPool& pool
 ) {
     if (threadCount == 0) {
         threadCount = 1;
@@ -175,11 +242,11 @@ Counts simulateDayParallel(
     }
 
     std::vector<Counts> localCounts(threadCount);
-    std::vector<std::thread> workers;
-    workers.reserve(threadCount);
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(threadCount);
 
     for (std::size_t worker = 0; worker < threadCount; ++worker) {
-        workers.emplace_back([&, worker]() {
+                tasks.push_back(pool.submit([&, worker]() {
                                     std::size_t firstRow = worker * n / threadCount;
             std::size_t lastRow = (worker + 1) * n / threadCount;
             std::size_t rowStep = 1;
@@ -255,11 +322,11 @@ Counts simulateDayParallel(
                     }
                 }
             }
-        });
+        }));
     }
 
-    for (std::thread& worker : workers) {
-        worker.join();
+        for (std::future<void>& task : tasks) {
+        task.get();
     }
 
     Counts total;
@@ -400,12 +467,13 @@ std::string layout = "strips";
     std::cout << "Vaccinated: " << vaccinatedCount << std::endl;
     std::ofstream csv("daily.csv");
     csv << "day,S,I,R,V,D,beta_eff,checksum" << std::endl;
+    ThreadPool pool(threadCount);
 
     double betaEff = beta * maskFactor;
     bool lockdownActive = false;
 
     simulateDayParallel(current, next, n, 0, betaEff,
-                static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout);
+                static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool);
 
     std::size_t infectedAfterOneDay = 0;
     for (const Cell& cell : next) {
@@ -434,7 +502,7 @@ csv << 1 << ','
     << gridChecksum(current) << std::endl;
 for (std::uint64_t day = 1; day < days; ++day) {
                                 simulateDayParallel(current, next, n, day, betaEff,
-                            static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout);
+                            static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool);
         current.swap(next);
 
         const Counts daily = countStates(current);
