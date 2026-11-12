@@ -232,7 +232,8 @@ Counts simulateDayParallel(
     std::uint64_t seed,
     std::size_t threadCount,
     const std::string& layout,
-    ThreadPool& pool
+    ThreadPool& pool,
+const std::string& executor
 ) {
     if (threadCount == 0) {
         threadCount = 1;
@@ -244,9 +245,10 @@ Counts simulateDayParallel(
     std::vector<Counts> localCounts(threadCount);
     std::vector<std::future<void>> tasks;
     tasks.reserve(threadCount);
+    std::vector<std::thread> dailyWorkers;
 
     for (std::size_t worker = 0; worker < threadCount; ++worker) {
-                tasks.push_back(pool.submit([&, worker]() {
+                auto work = [&, worker]() {
                                     std::size_t firstRow = worker * n / threadCount;
             std::size_t lastRow = (worker + 1) * n / threadCount;
             std::size_t rowStep = 1;
@@ -322,13 +324,20 @@ Counts simulateDayParallel(
                     }
                 }
             }
-        }));
+        };
+            if (executor == "pool") {
+                tasks.push_back(pool.submit(std::move(work)));
+            } else {
+                dailyWorkers.emplace_back(std::move(work));
+            }
     }
 
         for (std::future<void>& task : tasks) {
         task.get();
     }
-
+    for (std::thread& worker : dailyWorkers) {
+        worker.join();
+    }
     Counts total;
     for (const Counts& counts : localCounts) {
         total.susceptible += counts.susceptible;
@@ -381,6 +390,7 @@ std::size_t initialInfected = 10;
 double vaccinatedFraction = 0.0;
 std::uint64_t seed = 42;
 std::size_t threadCount = 1;
+std::string executor = "pool";
 std::string layout = "strips";
 
     for (int i = 1; i < argc; ++i) {
@@ -412,6 +422,8 @@ std::string layout = "strips";
             seed = std::stoull(argv[++i]);
         } else if (arg == "--threads" && i + 1 < argc) {
             threadCount = std::stoull(argv[++i]);
+        } else if (arg == "--executor" && i + 1 < argc) {
+            executor = argv[++i];
         } else if (arg == "--layout" && i + 1 < argc) {
             layout = argv[++i];
         } else {
@@ -467,13 +479,13 @@ std::string layout = "strips";
     std::cout << "Vaccinated: " << vaccinatedCount << std::endl;
     std::ofstream csv("daily.csv");
     csv << "day,S,I,R,V,D,beta_eff,checksum" << std::endl;
-    ThreadPool pool(threadCount);
+    ThreadPool pool(executor == "pool" ? threadCount : 1);
 
     double betaEff = beta * maskFactor;
     bool lockdownActive = false;
 
     simulateDayParallel(current, next, n, 0, betaEff,
-                static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool);
+                static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool, executor);
 
     std::size_t infectedAfterOneDay = 0;
     for (const Cell& cell : next) {
@@ -502,7 +514,7 @@ csv << 1 << ','
     << gridChecksum(current) << std::endl;
 for (std::uint64_t day = 1; day < days; ++day) {
                                 simulateDayParallel(current, next, n, day, betaEff,
-                            static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool);
+                            static_cast<std::uint8_t>(infectiousDays), mortality, seed, threadCount, layout, pool, executor);
         current.swap(next);
 
         const Counts daily = countStates(current);
