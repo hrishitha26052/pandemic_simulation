@@ -40,4 +40,4 @@ The simulation stops at extinction or the day limit by default. Use `--fixed-day
 - `scripts/run_part_e.sh`: ten-seed epidemiology experiments.
 - `scripts/plot_*.py`: create report figures from experiment CSVs.
 
-The completed report is included as `OOPD_Assignment_3_MT26952.docx`. Generated CSV, PPM, PDF, and graph files are ignored by Git; upload those result files with the report through Google Classroom.
+The completed report is included as `report.docx`. Generated CSV, PPM, PDF, and graph files are ignored by Git; upload those result files with the report through Google Classroom.
