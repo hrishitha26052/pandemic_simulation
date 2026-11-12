@@ -18,6 +18,7 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <chrono>
 
 class ThreadPool {
 public:
@@ -376,6 +377,47 @@ std::uint64_t gridChecksum(const Grid& grid) {
 
     return hash;
 }
+bool writeSnapshot(
+    const Grid& grid,
+    std::size_t n,
+    std::uint64_t day,
+    int ioLatencyMs
+) {
+    if (ioLatencyMs > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ioLatencyMs));
+    }
+
+    const std::string filename =
+        "snapshot_day_" + std::to_string(day) + ".ppm";
+    std::ofstream image(filename);
+    if (!image) {
+        std::cerr << "Could not write " << filename << std::endl;
+        return false;
+    }
+
+    image << "P3\n" << n << " " << n << "\n255\n";
+
+    for (std::size_t row = 0; row < n; ++row) {
+        for (std::size_t col = 0; col < n; ++col) {
+            const Cell& cell = grid[indexOf(row, col, n)];
+            int red = 220;
+            int green = 220;
+            int blue = 220;
+
+            switch (cell.state) {
+                case State::Susceptible: red = 220; green = 220; blue = 220; break;
+                case State::Infected:    red = 230; green = 30;  blue = 30;  break;
+                case State::Recovered:   red = 30;  green = 170; blue = 50;  break;
+                case State::Vaccinated: red = 30;  green = 80;  blue = 220; break;
+                case State::Dead:        red = 20;  green = 20;  blue = 20;  break;
+            }
+
+            image << red << ' ' << green << ' ' << blue << '\n';
+        }
+    }
+
+    return static_cast<bool>(image);
+}
 int main(int argc, char* argv[]) {
     std::size_t n = 10;
     std::size_t days = 30;
@@ -391,6 +433,10 @@ double vaccinatedFraction = 0.0;
 std::uint64_t seed = 42;
 std::size_t threadCount = 1;
 std::size_t chunkCount = 0;
+    std::size_t snapshotEvery = 0;
+    std::size_t maxPendingWrites = 2;
+    int ioLatencyMs = 0;
+    std::string snapshotMode = "blocking";
 std::string executor = "pool";
 std::string layout = "strips";
 
@@ -427,6 +473,14 @@ std::string layout = "strips";
             executor = argv[++i];
         } else if (arg == "--chunks" && i + 1 < argc) {
             chunkCount = std::stoull(argv[++i]);
+        } else if (arg == "--snapshot-every" && i + 1 < argc) {
+            snapshotEvery = std::stoull(argv[++i]);
+        } else if (arg == "--max-pending-writes" && i + 1 < argc) {
+            maxPendingWrites = std::stoull(argv[++i]);
+        } else if (arg == "--io-latency" && i + 1 < argc) {
+            ioLatencyMs = std::stoi(argv[++i]);
+        } else if (arg == "--snapshot-mode" && i + 1 < argc) {
+            snapshotMode = argv[++i];
         } else if (arg == "--layout" && i + 1 < argc) {
             layout = argv[++i];
         } else {
@@ -440,8 +494,15 @@ std::string layout = "strips";
         std::cerr << "Threads and chunks must be positive." << std::endl;
         return 1;
     }
-
+     if (ioLatencyMs < 0 ||
+        (snapshotMode != "blocking" && snapshotMode != "async") ||
+        (snapshotMode == "async" && maxPendingWrites == 0)) {
+        std::cerr << "Invalid snapshot mode, latency, or pending-write limit."
+                  << std::endl;
+        return 1;
+    }
     if (n == 0 || days == 0) {
+
         std::cerr << "N and days must be positive." << std::endl;
         return 1;
     }
@@ -489,6 +550,31 @@ std::string layout = "strips";
     std::ofstream csv("daily.csv");
     csv << "day,S,I,R,V,D,beta_eff,checksum" << std::endl;
     ThreadPool pool(executor == "pool" ? threadCount : 1);
+    std::vector<std::future<bool>> pendingWrites;
+
+    auto saveSnapshot = [&](std::uint64_t snapshotDay) {
+        if (snapshotMode == "blocking") {
+            if (!writeSnapshot(current, n, snapshotDay, ioLatencyMs)) {
+                std::cerr << "Snapshot failed for day " << snapshotDay << std::endl;
+            }
+            return;
+        }
+
+        while (pendingWrites.size() >= maxPendingWrites) {
+            if (!pendingWrites.front().get()) {
+                std::cerr << "Snapshot failed." << std::endl;
+            }
+            pendingWrites.erase(pendingWrites.begin());
+        }
+
+        Grid snapshot = current;
+        pendingWrites.push_back(std::async(
+            std::launch::async,
+            [snapshot = std::move(snapshot), n, snapshotDay, ioLatencyMs]() {
+                return writeSnapshot(snapshot, n, snapshotDay, ioLatencyMs);
+            }
+        ));
+    };
 
     double betaEff = beta * maskFactor;
     bool lockdownActive = false;
@@ -521,6 +607,9 @@ csv << 1 << ','
     << dayOne.dead << ','
     << 0.08 << ','
     << gridChecksum(current) << std::endl;
+    if (snapshotEvery > 0 && 1 % snapshotEvery == 0) {
+        saveSnapshot(1);
+    }
 for (std::uint64_t day = 1; day < days; ++day) {
                                 simulateDayParallel(current, next, n, day, betaEff,
                             static_cast<std::uint8_t>(infectiousDays), mortality, seed, chunkCount, layout, pool, executor);
@@ -535,6 +624,10 @@ for (std::uint64_t day = 1; day < days; ++day) {
             << daily.dead << ','
             << betaEff << ','
             << gridChecksum(current) << std::endl;
+        const std::uint64_t completedDay = day + 1;
+        if (snapshotEvery > 0 && completedDay % snapshotEvery == 0) {
+            saveSnapshot(completedDay);
+        }
         const double infectedFraction =
             static_cast<double>(daily.infected) / cellCount;
 
@@ -561,7 +654,12 @@ for (std::uint64_t day = 1; day < days; ++day) {
               << finalCounts.recovered << "/"
               << finalCounts.vaccinated << "/"
               << finalCounts.dead << std::endl;
-    std::cout << "Final checksum: " << gridChecksum(current) << std::endl;
+        for (std::future<bool>& write : pendingWrites) {
+        if (!write.get()) {
+            std::cerr << "Snapshot failed." << std::endl;
+        }
+    }
+std::cout << "Final checksum: " << gridChecksum(current) << std::endl;
         std::cout << "Created two grids with "
               << current.size() << " cells each." << std::endl;
     return 0;
